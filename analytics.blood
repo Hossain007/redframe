@@ -1,0 +1,787 @@
+namespace redframe
+
+// Stable sorted positions allow equal values to share a rank.
+@export("rf_rank")
+pub fn rank(x: [f64], idx: [u64], mut y: [f64], method: u64, pct: u64) {
+    let i = 0u64
+    let dense = 0u64
+    while i < idx.len() && !std.f64.is_nan(x[idx[i]]) {
+        let j = i+1
+        while j < idx.len() && x[idx[i]] == x[idx[j]] { j += 1 }
+        dense += 1
+        for p in i..j {
+            y[idx[p]] = if method == 0 { (i+j+1).to_f64()/2.0 }
+            else if method == 1 { (i+1).to_f64() }
+            else if method == 2 { j.to_f64() }
+            else if method == 3 { (p+1).to_f64() } else { dense.to_f64() }
+        }
+        i = j
+    }
+    if pct > 0 {
+        let denom = if method == 4 { dense } else { i }
+        for j in 0..i { y[idx[j]] /= denom.to_f64() }
+    }
+    for j in i..idx.len() { y[idx[j]] = missing() }
+}
+
+@export("rf_corr")
+pub fn corr(x: [f64], y: [f64], min_obs: u64, covariance: u64, ddof: u64) -> f64 {
+    let n = 0u64
+    let mx = 0.0
+    let my = 0.0
+    let c = 0.0
+    let vx = 0.0
+    let vy = 0.0
+    for i in 0..x.len() {
+        let a = x[i]
+        let b = y[i]
+        if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+            n += 1
+            let dx = a-mx
+            let dy = b-my
+            mx += dx/n.to_f64()
+            my += dy/n.to_f64()
+            vx += dx*(a-mx)
+            vy += dy*(b-my)
+            c += dx*(b-my)
+        }
+    }
+    if n < min_obs { missing() }
+    else if covariance == 1 { if n <= ddof { missing() } else { c/(n-ddof).to_f64() } }
+    else if vx <= 0.0 || vy <= 0.0 { missing() }
+    else { c/std.f64.sqrt(vx*vy) }
+}
+
+@export("rf_ewm")
+pub fn weighted(x: [f64], mut y: [f64], alpha: f64, least: u64, adjust: u64, ignore: u64) {
+    // With adjustment, numerator and denominator can decay independently.
+    // Preserve the last value across empty gaps, even if the weight underflows.
+    if adjust == 1 {
+        let numerator: f64 = 0.0
+        let denominator: f64 = 0.0
+        let last = missing()
+        let count = 0u64
+        let decay = 1.0-alpha
+        let ok = true
+        for i in 0..x.len() {
+            let v = x[i]
+            if !std.f64.is_nan(v) {
+                numerator = numerator*decay+v
+                denominator = denominator*decay+1.0
+                last = numerator/denominator
+                if (std.f64.to_bits(last) & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 { ok = false; break }
+                count += 1
+            } else if ignore == 0 {
+                numerator *= decay
+                denominator *= decay
+            }
+            y[i] = if count >= least { last } else { missing() }
+        }
+        if ok { return }
+    }
+    let n = 0u64
+    let w = 1.0
+    let avg = missing()
+    let fresh = if adjust == 1 { 1.0 } else { alpha }
+    for i in 0..x.len() {
+        let v = x[i]
+        let present = !std.f64.is_nan(v)
+        if present { n += 1 }
+        if std.f64.is_nan(avg) { avg = v }
+        else if present || ignore == 0 {
+            w *= 1.0-alpha
+            if present {
+                avg = (avg*w+fresh*v)/(w+fresh)
+                w = if adjust == 1 { w+fresh } else { 1.0 }
+            }
+        }
+        y[i] = if n >= least { avg } else { missing() }
+    }
+}
+
+@export("rf_scan")
+pub fn scan(x: [f64], mut y: [f64], high: u64) {
+    let s = missing()
+    for i in 0..x.len() {
+        let v = x[i]
+        if std.f64.is_nan(s) || (high == 1 && v > s) || (high == 0 && v < s) { s = v }
+        y[i] = if std.f64.is_nan(v) { missing() } else { s }
+    }
+}
+
+// One forward scan over sorted keys, saving the most recent matching row.
+@export("rf_asof")
+pub fn asof(x: [f64], y: [f64], mut idx: [u64], direction: u64, exact: u64, tol: f64) {
+    let j = 0u64
+    let k = 0u64
+    for i in 0..x.len() {
+        let v = x[i]
+        while j < y.len() && (y[j] < v || (exact == 1 && y[j] == v)) { j += 1 }
+        while k < y.len() && (y[k] < v || (exact == 0 && y[k] == v)) { k += 1 }
+        let back = direction != 1 && j > 0 && v-y[j-1] <= tol
+        let ahead = direction != 0 && k < y.len() && y[k]-v <= tol
+        idx[i] = if back && (!ahead || v-y[j-1] <= y[k]-v) { j-1 }
+                 else if ahead { k } else { y.len() }
+    }
+}
+
+test "pairwise observations" {
+    let x: [f64; 4] = [1.0, missing(), 3.0, 4.0]
+    let y: [f64; 4] = [1.0, 2.0, 3.0, missing()]
+    assert corr(x,y,2,0,1) == 1.0
+    assert corr(x,y,2,1,1) == 2.0
+}
+
+// IEEE-754 sortable key. Signed zero compares equal. Every NaN places last.
+fn sortable(v: f64, desc: u64) -> u64 {
+    let sign = 0x8000000000000000u64
+    let mask = 0xffffffffffffffffu64
+    let bits = if v == 0.0 { 0u64 } else { std.f64.to_bits(v) }
+    let asc = if bits >= sign { bits ^ mask } else { bits ^ sign }
+    if std.f64.is_nan(v) { mask } else if desc == 1 { asc ^ mask } else { asc }
+}
+
+fn scatter(src: [u64], mut dst: [u64], keys: [u64], mut counts: [u64], shift: u64) {
+    for k in 0..256u64 { counts[k] = 0 }
+    for i in 0..keys.len() {
+        let digit = (keys[i] >> shift) & 255
+        counts[digit] += 1
+    }
+    let sum = 0u64
+    for k in 0..256u64 {
+        let n = counts[k]
+        counts[k] = sum
+        sum += n
+    }
+    for i in 0..src.len() {
+        let j = src[i]
+        let digit = (keys[j] >> shift) & 255
+        dst[counts[digit]] = j
+        counts[digit] += 1
+    }
+}
+
+// Keep a 32-bit row number and four key bytes in a single word.
+// All but one of the eight passes can read their keys sequentially.
+fn packed_pass(src: [u64], mut dst: [u64], mut offsets: [u64], pass: u64, n: u64) {
+    let base = pass*256
+    let shift = (pass & 3)*8
+    for i in 0..n {
+        let v = src[i]
+        let bucket = base + ((v >> shift) & 255)
+        dst[offsets[bucket]] = v
+        offsets[bucket] += 1
+    }
+}
+
+fn packed_radix(x: [f64], mut idx: [u64], mut tmp: [u64], mut keys: [u64], mut offsets: [u64], desc: u64) {
+    for k in 0..2048u64 { offsets[k] = 0 }
+    for i in 0..x.len() {
+        let key = sortable(x[i],desc)
+        keys[i] = key >> 32
+        idx[i] = (i << 32) | (key & 0xffffffffu64)
+        offsets[key & 255] += 1
+        offsets[256+((key >> 8) & 255)] += 1
+        offsets[512+((key >> 16) & 255)] += 1
+        offsets[768+((key >> 24) & 255)] += 1
+        offsets[1024+((key >> 32) & 255)] += 1
+        offsets[1280+((key >> 40) & 255)] += 1
+        offsets[1536+((key >> 48) & 255)] += 1
+        offsets[1792+(key >> 56)] += 1
+    }
+    for pass in 0..8u64 {
+        let sum = 0u64
+        for k in 0..256u64 {
+            let at = pass*256+k
+            let count = offsets[at]
+            offsets[at] = sum
+            sum += count
+        }
+    }
+    packed_pass(idx,mut tmp,mut offsets,0,x.len())
+    packed_pass(tmp,mut idx,mut offsets,1,x.len())
+    packed_pass(idx,mut tmp,mut offsets,2,x.len())
+    for i in 0..tmp.len() {
+        let v = tmp[i]
+        let row = v >> 32
+        let bucket = 768+((v >> 24) & 255)
+        idx[offsets[bucket]] = (row << 32) | keys[row]
+        offsets[bucket] += 1
+    }
+    packed_pass(idx,mut tmp,mut offsets,4,x.len())
+    packed_pass(tmp,mut idx,mut offsets,5,x.len())
+    packed_pass(idx,mut tmp,mut offsets,6,x.len())
+    for i in 0..tmp.len() {
+        let v = tmp[i]
+        let bucket = 1792+((v >> 24) & 255)
+        idx[offsets[bucket]] = v >> 32
+        offsets[bucket] += 1
+    }
+}
+
+@export("rf_radix")
+pub fn radix(x: [f64], mut idx: [u64], mut tmp: [u64], mut keys: [u64], mut counts: [u64], desc: u64) {
+    if x.len() <= 0xffffffffu64 && counts.len() >= 2048 {
+        packed_radix(x,mut idx,mut tmp,mut keys,mut counts,desc)
+        return
+    }
+    for i in 0..x.len() {
+        idx[i] = i
+        keys[i] = sortable(x[i],desc)
+    }
+    for p in 0..4u64 {
+        scatter(idx,mut tmp,keys,mut counts,p*16)
+        scatter(tmp,mut idx,keys,mut counts,p*16+8)
+    }
+}
+
+// Bias corrected sample skewness and excess kurtosis.
+@export("rf_moment")
+pub fn moment(x: [f64], order: u64) -> f64 {
+    let n = 0u64
+    let avg = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        if !std.f64.is_nan(v) {
+            n += 1
+            avg += (v-avg)/n.to_f64()
+        }
+    }
+    if n < order { return missing() }
+    let m2 = 0.0
+    let m = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        if !std.f64.is_nan(v) {
+            let d = v-avg
+            let q = d*d
+            m2 += q
+            m += if order == 3 { d*q } else { q*q }
+        }
+    }
+    let t = n.to_f64()
+    if m2 == 0.0 { 0.0 }
+    else if order == 3 { t*std.f64.sqrt(t-1.0)*m/((t-2.0)*m2*std.f64.sqrt(m2)) }
+    else { (t-1.0)*((t+1.0)*t*m/(m2*m2)-3.0*(t-1.0))/((t-2.0)*(t-3.0)) }
+}
+
+// Binary search for half-open intervals. Missing or out-of-range values
+// receive the sentinel -1, stored in the signed output vector.
+@export("rf_bins")
+pub fn bins(x: [f64], edges: [f64], mut codes: [i64], right: u64, lowest: u64) {
+    for i in 0..x.len() {
+        let v = x[i]
+        let lo = 0u64
+        let hi = edges.len()
+        while lo < hi {
+            let mid = lo+(hi-lo)/2
+            if edges[mid] < v || (right == 0 && edges[mid] == v) { lo = mid+1 }
+            else { hi = mid }
+        }
+        codes[i] = if lowest == 1 && v == edges[0] { 0 }
+                   else if lo == 0 || lo == edges.len() { -1 }
+                   else { (lo-1).to_i64() }
+    }
+}
+
+// Stream a boolean mask once, then gather all columns by the same positions.
+@export("rf_nonzero")
+pub fn nonzero(mask: [u8], mut positions: [u64]) -> u64 {
+    let count = 0u64
+    for i in 0..mask.len() {
+        if count == positions.len() { break }
+        positions[count] = i
+        count += if mask[i] == 0 { 0 } else { 1 }
+    }
+    count
+}
+
+// Remove the leaving observation before the Welford update. Rebase when
+// the centered sum collapses to avoid accumulating cancellation errors.
+@export("rf_variance")
+pub fn variance(x: [f64], start: [u64], end: [u64], mut y: [f64], least: u64, op: u64, ddof: u64) {
+    let n = 0u64
+    let mean: f64 = 0.0
+    let m2: f64 = 0.0
+    let lo = 0u64
+    let hi = 0u64
+    for i in 0..start.len() {
+        let before = m2
+        while lo < start[i] && lo < hi {
+            let v = x[lo]
+            if !std.f64.is_nan(v) {
+                n -= 1
+                if n == 0 { mean = 0.0; m2 = 0.0 }
+                else {
+                    let d = v-mean
+                    mean -= d/n.to_f64()
+                    m2 -= d*(v-mean)
+                    if n == 1 { m2 = 0.0 }
+                }
+            }
+            lo += 1
+        }
+        lo = start[i]
+        if hi < lo { hi = lo }
+        while hi < end[i] {
+            let v = x[hi]
+            if !std.f64.is_nan(v) {
+                n += 1
+                let d = v-mean
+                mean += d/n.to_f64()
+                m2 += d*(v-mean)
+            }
+            hi += 1
+        }
+        if n >= 2 && (m2 < 0.0 || m2 < before*0.00000001) {
+            m2 = 0.0
+            mean = 0.0
+            n = 0
+            for j in lo..hi {
+                let t = x[j]
+                if !std.f64.is_nan(t) {
+                    n += 1
+                    let d = t-mean
+                    mean += d/n.to_f64()
+                    m2 += d*(t-mean)
+                }
+            }
+        }
+        y[i] = if n < least || n <= ddof { missing() }
+               else if op == 5 { m2/(n-ddof).to_f64() }
+               else { std.f64.sqrt(m2/(n-ddof).to_f64()) }
+    }
+}
+
+// Sorted unsigned order keys preserve the low bits of integer timestamps.
+// The caller biases signed keys by flipping their sign bit.
+@export("rf_asof64")
+pub fn asof64(x: [u64], y: [u64], mut idx: [u64], direction: u64, exact: u64, tol: u64) {
+    let j = 0u64
+    let k = 0u64
+    for i in 0..x.len() {
+        let v = x[i]
+        while j < y.len() && (y[j] < v || (exact == 1 && y[j] == v)) { j += 1 }
+        while k < y.len() && (y[k] < v || (exact == 0 && y[k] == v)) { k += 1 }
+        let back = direction != 1 && j > 0 && v-y[j-1] <= tol
+        let ahead = direction != 0 && k < y.len() && y[k]-v <= tol
+        idx[i] = if back && (!ahead || v-y[j-1] <= y[k]-v) { j-1 }
+                 else if ahead { k } else { y.len() }
+    }
+}
+
+// Return new start and end offsets for a trailing interval (t-width, t].
+// Duplicates are restricted to observations up to and including the current row.
+@export("rf_bounds")
+pub fn bounds(t: [u64], mut start: [u64], mut end: [u64], width: u64, left: u64, right: u64) {
+    let lo = 0u64
+    let hi = 0u64
+    for i in 0..t.len() {
+        while lo <= i && (t[i]-t[lo] > width || (left == 0 && t[i]-t[lo] == width)) { lo += 1 }
+        while hi <= i && (right == 1 || t[hi] < t[i]) { hi += 1 }
+        start[i] = lo
+        end[i] = if hi < lo { lo } else { hi }
+    }
+}
+
+// Monotone start/end positions allow one pass even for centered,
+// irregular and expanding windows. Counts include infinities.
+@export("rf_extrema")
+pub fn extrema(x: [f64], start: [u64], end: [u64], mut queue: [u64], mut y: [f64], least: u64, op: u64) {
+    let head = 0u64
+    let tail = 0u64
+    let lo = 0u64
+    let hi = 0u64
+    let n = 0u64
+    for i in 0..start.len() {
+        while lo < start[i] && lo < hi {
+            if !std.f64.is_nan(x[lo]) { n -= 1 }
+            lo += 1
+        }
+        lo = start[i]
+        if hi < lo { hi = lo }
+        while head < tail && queue[head] < lo { head += 1 }
+        while hi < end[i] {
+            let v = x[hi]
+            if !std.f64.is_nan(v) {
+                n += 1
+                if op != 1 {
+                    while head < tail && ((op == 3 && x[queue[tail-1]] >= v) || (op == 4 && x[queue[tail-1]] <= v)) {
+                        tail -= 1
+                    }
+                    queue[tail] = hi
+                    tail += 1
+                }
+            }
+            hi += 1
+        }
+        y[i] = if op == 1 { if hi-lo >= least { n.to_f64() } else { missing() } }
+               else if n < least || head == tail { missing() } else { x[queue[head]] }
+    }
+}
+
+// Separate compensation for entering and leaving values prevents rounding
+// drift across moving windows. Repeated values preserve their exact mean.
+@export("rf_range_sum")
+pub fn range_sum(x: [f64], start: [u64], end: [u64], mut y: [f64], least: u64, mean: u64) {
+    let lo = 0u64
+    let hi = 0u64
+    let n = 0u64
+    let s: f64 = 0.0
+    let add_err: f64 = 0.0
+    let sub_err: f64 = 0.0
+    let repeated = 0u64
+    let prev = missing()
+    for i in 0..start.len() {
+        while lo < start[i] && lo < hi {
+            let v = x[lo]
+            if !std.f64.is_nan(v) {
+                let delta = 0.0-v-sub_err
+                let next = s+delta
+                sub_err = next-s-delta
+                s = next
+                n -= 1
+            }
+            lo += 1
+        }
+        lo = start[i]
+        if hi < lo { hi = lo }
+        if n == 0 { s = 0.0; add_err = 0.0; sub_err = 0.0; repeated = 0 }
+        while hi < end[i] {
+            let v = x[hi]
+            if !std.f64.is_nan(v) {
+                let delta = v-add_err
+                let next = s+delta
+                add_err = next-s-delta
+                s = next
+                n += 1
+                repeated = if v == prev { repeated+1 } else { 1 }
+                prev = v
+            }
+            hi += 1
+        }
+        y[i] = if n < least || (mean == 1 && n == 0) { missing() }
+               else if n == 0 { 0.0 }
+               else if repeated >= n { if mean == 1 { prev } else { prev*n.to_f64() } }
+               else if mean == 1 { s/n.to_f64() } else { s }
+    }
+}
+
+test "adjacent integer keys above double precision" {
+    let left: [u64; 2] = [9007199254740992, 9007199254740993]
+    let right: [u64; 1] = [9007199254740992]
+    let result: [u64; 2] = [0, 0]
+    asof64(left,right,mut result,0,1,0)
+    assert result[0] == 0 && result[1] == 1
+}
+
+test "right closed windows with duplicate times" {
+    let ticks: [u64; 4] = [0, 1, 1, 3]
+    let a: [u64; 4] = [0, 0, 0, 0]
+    let b: [u64; 4] = [0, 0, 0, 0]
+    bounds(ticks,mut a,mut b,2,0,1)
+    assert a[2] == 0 && b[2] == 3 && a[3] == 3 && b[3] == 4
+    let x: [f64; 4] = [1.0, missing(), 3.0, 7.0]
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    range_sum(x,a,b,mut out,1,1)
+    assert out[2] == 2.0 && out[3] == 7.0
+}
+
+// Operate on signed timestamp bit patterns without overflowing at either limit.
+// Mode zero rounds ties to even. Modes one and two are floor and ceiling.
+@export("rf_round_time")
+pub fn round_time(mut ticks: [u64], step: u64, mode: u64) -> u64 {
+    let sign = 9223372036854775808u64
+    let max = 18446744073709551615u64
+    if step == 0 || step >= sign || mode > 2 { return 1 }
+    for i in 0..ticks.len() {
+        let v = ticks[i]
+        if v != sign {
+            let neg = v > sign
+            let mag = if neg { max-v+1 } else { v }
+            let q = mag/step
+            let r = mag-q*step
+            let up = if mode == 0 {
+                r > step-r || (r == step-r && q/2*2 != q)
+            } else { r != 0 && ((mode == 1 && neg) || (mode == 2 && !neg)) }
+            let base = mag-r
+            if up {
+                if base > sign-step || (base == sign-step && !neg) { return 1 }
+                base += step
+            }
+            ticks[i] = if neg && base != 0 { max-base+1 } else { base }
+        }
+    }
+    0
+}
+
+test "negative half ties round to even and missing timestamps survive" {
+    let a: [u64; 5] = [18446744073709551613,18446744073709551615,1,3,9223372036854775808]
+    let status = round_time(mut a,2,0)
+    assert status == 0
+    assert a[0] == 18446744073709551612 && a[1] == 0 && a[2] == 0 && a[3] == 4
+    assert a[4] == 9223372036854775808
+}
+
+test "compact mask with trailing false values into exact storage" {
+    let mask: [u8; 6] = [0,1,0,1,0,0]
+    let out: [u64; 2] = [0,0]
+    let count = nonzero(mask, mut out)
+    assert count == 2 && out[0] == 1 && out[1] == 3
+}
+
+// For fixed trailing windows the entering and leaving positions are implicit.
+// Replace two valid observations together so the mean needs one division.
+@export("rf_fixed_variance")
+pub fn fixed_variance(x: [f64], mut y: [f64], width: u64, least: u64, op: u64, ddof: u64) {
+    let n = 0u64
+    let mean: f64 = 0.0
+    let m2: f64 = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        let old = if i >= width { x[i-width] } else { missing() }
+        let enter = !std.f64.is_nan(v)
+        let leave = !std.f64.is_nan(old)
+        let before = m2
+        if enter && leave {
+            if n == 1 { mean = v; m2 = 0.0 }
+            else {
+                let delta = v-old
+                let prev = mean
+                mean += delta/n.to_f64()
+                m2 += delta*((v-mean)+(old-prev))
+            }
+        } else if enter {
+            n += 1
+            let d = v-mean
+            mean += d/n.to_f64()
+            m2 += d*(v-mean)
+        } else if leave {
+            n -= 1
+            if n == 0 { mean = 0.0; m2 = 0.0 }
+            else {
+                let d = old-mean
+                mean -= d/n.to_f64()
+                m2 -= d*(old-mean)
+                if n == 1 { m2 = 0.0 }
+            }
+        }
+        if n >= 2 && (m2 < 0.0 || m2 < before*0.00000001) {
+            let start = if i >= width { i-width+1 } else { 0u64 }
+            mean = 0.0
+            m2 = 0.0
+            n = 0
+            for j in start..(i+1) {
+                let z = x[j]
+                if !std.f64.is_nan(z) {
+                    n += 1
+                    let d = z-mean
+                    mean += d/n.to_f64()
+                    m2 += d*(z-mean)
+                }
+            }
+        }
+        y[i] = if n < least || n <= ddof { missing() }
+               else if op == 5 { m2/(n-ddof).to_f64() }
+               else { std.f64.sqrt(m2/(n-ddof).to_f64()) }
+    }
+}
+
+test "fixed variance replaces and removes observations" {
+    let x: [f64; 5] = [1.0,3.0,5.0,missing(),7.0]
+    let y: [f64; 5] = [0.0,0.0,0.0,0.0,0.0]
+    fixed_variance(x,mut y,2,1,5,1)
+    assert std.f64.is_nan(y[0]) && y[1] == 2.0 && y[2] == 2.0
+    assert std.f64.is_nan(y[3]) && std.f64.is_nan(y[4])
+}
+
+// Start the stable radix sort with the high 16 bits. Each worker owns a
+// contiguous input stripe, its private histogram and an equally sized output.
+// Record absolute stripe offsets so the next phase can concatenate runs in
+// input order without any concurrent writes to shared destinations.
+@export("rf_radix_split")
+pub fn radix_split(x: [f64], mut rows: [u64], mut ends: [u64], start: u64, desc: u64) {
+    for k in 0..65537u64 { ends[k] = 0 }
+    for i in 0..x.len() {
+        ends[1 + (sortable(x[i],desc) >> 48)] += 1
+    }
+    let total = start
+    ends[0] = start
+    for k in 1..65537u64 {
+        let count = ends[k]
+        ends[k] = total
+        total += count
+    }
+    for i in 0..x.len() {
+        let slot = 1 + (sortable(x[i],desc) >> 48)
+        rows[ends[slot]-start] = start+i
+        ends[slot] += 1
+    }
+}
+
+// Plan contiguous ranges of whole buckets, balancing by row count. Never
+// break a tie across workers, and reserve scratch only for the largest run.
+@export("rf_radix_plan")
+pub fn radix_plan(ends: [u64], mut plan: [u64], target: u64) -> u64 {
+    let count = 0u64
+    let largest = 0u64
+    let p = 0u64
+    for k in 0..65536u64 {
+        let n = 0u64
+        let j = k
+        while j < ends.len() {
+            n += ends[j+1]-ends[j]
+            j += 65537
+        }
+        count += n
+        if n > largest && k != 65535 { largest = n }
+        if count >= target || (k == 65535 && count > 0) {
+            plan[p] = k+1
+            plan[p+1] = count
+            plan[p+2] = largest
+            p += 3
+            count = 0
+            largest = 0
+        }
+    }
+    p
+}
+
+// The low 48 bits remain. Work on one bucket at a time to keep the six
+// scatters local. Pack the source row with its two remaining high digits.
+@export("rf_radix_finish")
+pub fn radix_finish(x: [f64], rows: [u64], ends: [u64], mut out: [u64], mut a: [u64], mut b: [u64], mut keys: [u64], mut offsets: [u64], first: u64, last: u64, desc: u64) {
+    let base = 0u64
+    for k in first..last {
+        let n = 0u64
+        let j = k
+        // The largest non-NaN key starts with 0xfff0. Bucket 0xffff
+        // is exclusively missing, so its input order is already final.
+        if k == 65535 {
+            while j < ends.len() {
+                for p in ends[j]..ends[j+1] {
+                    out[base] = rows[p]
+                    base += 1
+                }
+                j += 65537
+            }
+            break
+        }
+        let diff = 0u64
+        let prev = 0u64
+        while j < ends.len() {
+            for p in ends[j]..ends[j+1] {
+                let row = rows[p]
+                let v = sortable(x[row],desc)
+                if n != 0 { diff = diff | (prev ^ v) }
+                prev = v
+                a[n] = (n << 32) | (v & 0xffffffffu64)
+                keys[n] = (row << 32) | (v >> 32)
+                n += 1
+            }
+            j += 65537
+        }
+        if n == 0 { continue }
+        if diff == 0 {
+            for i in 0..n { out[base+i] = keys[i] >> 32 }
+        } else if n < 32 {
+            for i in 0..n {
+                let row = keys[i] >> 32
+                let v = sortable(x[row],desc)
+                let pos = base+i
+                while pos > base && sortable(x[out[pos-1]],desc) > v {
+                    out[pos] = out[pos-1]
+                    pos -= 1
+                }
+                out[pos] = row
+            }
+        } else {
+            for t in 0..1536u64 { offsets[t] = 0 }
+            for i in 0..n {
+                let v = a[i]
+                let hi = keys[i]
+                offsets[v & 255] += 1
+                offsets[256+((v >> 8) & 255)] += 1
+                offsets[512+((v >> 16) & 255)] += 1
+                offsets[768+((v >> 24) & 255)] += 1
+                offsets[1024+(hi & 255)] += 1
+                offsets[1280+((hi >> 8) & 255)] += 1
+            }
+            for pass in 0..6u64 {
+                let sum = 0u64
+                for d in 0..256u64 {
+                    let at = pass*256+d
+                    let count = offsets[at]
+                    offsets[at] = sum
+                    sum += count
+                }
+            }
+            packed_pass(a,mut b,mut offsets,0,n)
+            packed_pass(b,mut a,mut offsets,1,n)
+            packed_pass(a,mut b,mut offsets,2,n)
+            for i in 0..n {
+                let v = b[i]
+                let bucket = 768+((v >> 24) & 255)
+                a[offsets[bucket]] = keys[v >> 32]
+                offsets[bucket] += 1
+            }
+            packed_pass(a,mut b,mut offsets,4,n)
+            for i in 0..n {
+                let v = b[i]
+                let bucket = 1280+((v >> 8) & 255)
+                out[base+offsets[bucket]] = v >> 32
+                offsets[bucket] += 1
+            }
+        }
+        base += n
+    }
+}
+
+// No equal values span two jobs. Emit doubled integer ranks to preserve
+// half-integers exactly. Repartition by source stripe before inverting the
+// permutation, keeping both parallel phases exclusive to their own slices.
+@export("rf_rank_pack")
+pub fn rank_pack(x: [f64], idx: [u64], ends: [u64], mut packed: [u64], mut dest: [u64], first: u64, last: u64, start: u64, width: u64, method: u64) {
+    let pos = 0u64
+    for worker in 0..dest.len() {
+        let base = 65537*worker
+        dest[worker] = pos
+        pos += ends[base+last]-ends[base+first]
+    }
+    let i = 0u64
+    while i < idx.len() {
+        let j = i+1
+        let v = x[idx[i]]
+        let missing = std.f64.is_nan(v)
+        if missing { j = idx.len() }
+        else if method != 3 {
+            while j < idx.len() && v == x[idx[j]] { j += 1 }
+        }
+        let tie = if method == 0 { 2*start+i+j+1 }
+                  else if method == 1 { 2*(start+i+1) }
+                  else { 2*(start+j) }
+        for p in i..j {
+            let row = idx[p]
+            let stripe = row/width
+            let rank = if missing { 0u64 } else { tie }
+            packed[dest[stripe]] = (row << 32) | rank
+            dest[stripe] += 1
+        }
+        i = j
+    }
+    for worker in 0..dest.len() { dest[worker] += start }
+}
+
+@export("rf_rank_unpack")
+pub fn rank_unpack(packed: [u64], dest: [u64], mut out: [f64], worker: u64, workers: u64, start: u64) {
+    let j = worker
+    while j < dest.len() {
+        let from = if j == 0 { 0u64 } else { dest[j-1] }
+        for k in from..dest[j] {
+            let v = packed[k]
+            let r = v & 0xffffffffu64
+            out[(v >> 32)-start] = if r == 0 { missing() } else { r.to_f64()*0.5 }
+        }
+        j += workers
+    }
+}

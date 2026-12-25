@@ -1,0 +1,417 @@
+namespace redframe
+
+fn missing() -> f64 { std.f64.from_bits(0x7ff8000000000000) }
+
+// Keep the inner loop independent so LLVM can vectorize the NaN test,
+// sum and count together. Only NaN differs from itself. A double
+// represents every integer count exactly through 2^53 elements.
+fn centered_sum(x: [f64], origin: f64, mut out: [f64]) {
+    let sums: [f64; 32] = [0.0; 32]
+    let counts: [f64; 32] = [0.0; 32]
+    let i = 0u64
+    while i+32 <= x.len() {
+        for j in 0..32 {
+            let v = x[i+j]
+            let d = v-origin
+            sums[j] += if v != v { 0.0 } else { d }
+            counts[j] += if v != v { 0.0 } else { 1.0 }
+        }
+        i += 32
+    }
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for j in 0..32 {
+        sum += sums[j]
+        n += counts[j]
+    }
+    while i < x.len() {
+        let v = x[i]
+        if !std.f64.is_nan(v) { sum += v-origin; n += 1.0 }
+        i += 1
+    }
+    out[0] = sum
+    out[1] = n
+}
+
+// Center on an observed value before accumulating to remove a large common
+// offset. The second pass corrects for rounding of the first pass mean.
+fn sample_variance(x: [f64]) -> f64 {
+    let i = 0u64
+    while i < x.len() && std.f64.is_nan(x[i]) { i += 1 }
+    if i == x.len() { return missing() }
+    let origin = x[i]
+    let out: [f64; 2] = [0.0,0.0]
+    centered_sum(x,origin,mut out)
+    let n = out[1]
+    if n < 2.0 { return missing() }
+    let center = out[0]/n
+    let ss: [f64; 32] = [0.0; 32]
+    let rs: [f64; 32] = [0.0; 32]
+    i = 0
+    while i+32 <= x.len() {
+        for j in 0..32 {
+            let v = x[i+j]
+            let a = (v-origin)-center
+            let d = if v != v { 0.0 } else { a }
+            ss[j] += d*d
+            rs[j] += d
+        }
+        i += 32
+    }
+    let squares: f64 = 0.0
+    let residual: f64 = 0.0
+    for j in 0..32 {
+        squares += ss[j]
+        residual += rs[j]
+    }
+    while i < x.len() {
+        let v = x[i]
+        if !std.f64.is_nan(v) {
+            let d = (v-origin)-center
+            squares += d*d
+            residual += d
+        }
+        i += 1
+    }
+    (squares-residual*(residual/n))/(n-1.0)
+}
+
+fn observed(x: [f64], mean: bool) -> f64 {
+    let out: [f64; 2] = [0.0,0.0]
+    centered_sum(x,0.0,mut out)
+    if !mean { return out[0] }
+    if out[1] == 0.0 { missing() } else { out[0]/out[1] }
+}
+
+// Arithmetic propagates NaN. Use a short probe so a column with regular
+// missing values goes directly to the counted path. Retry on later NaNs.
+fn plain_sum(x: [f64]) -> f64 {
+    let lanes: [f64; 32] = [0.0; 32]
+    let i = 0u64
+    while i+32 <= x.len() {
+        for j in 0..32 { lanes[j] += x[i+j] }
+        i += 32
+    }
+    let result: f64 = 0.0
+    for j in 0..32 { result += lanes[j] }
+    while i < x.len() { result += x[i]; i += 1 }
+    result
+}
+
+fn has_early_nan(x: [f64]) -> bool {
+    let end = if x.len() < 64 { x.len() } else { 64u64 }
+    for i in 0..end { if std.f64.is_nan(x[i]) { return true } }
+    false
+}
+
+// Partial results for the native thread scheduler. Never average local means.
+@export("rf_partial")
+pub fn partial(x: [f64], mut out: [f64]) {
+    if !has_early_nan(x) {
+        let total = plain_sum(x)
+        if total == total {
+            out[0] = total
+            out[1] = x.len().to_f64()
+            return
+        }
+    }
+    centered_sum(x,0.0,mut out)
+}
+
+@export("rf_combine")
+pub fn combine(stats: [f64], op: u64) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    let i = 0u64
+    while i+1 < stats.len() {
+        sum += stats[i]
+        n += stats[i+1]
+        i += 2
+    }
+    if op == 0 { sum } else if n == 0.0 { missing() } else { sum/n }
+}
+
+// 0 sum, 1 count, 2 mean, 3 min, 4 max, 5 sample variance, 6 sample std
+@export("rf_reduce")
+pub fn reduce(x: [f64], op: u64) -> f64 {
+    if (op == 0 || op == 2) && x.len() != 0 && !has_early_nan(x) {
+        let total = plain_sum(x)
+        if !std.f64.is_nan(total) {
+            return if op == 0 { total } else { total/x.len().to_f64() }
+        }
+    }
+    if op == 0 || op == 2 { return observed(x,op == 2) }
+    if op >= 5 {
+        let variance = sample_variance(x)
+        return if op == 5 { variance } else { std.f64.sqrt(variance) }
+    }
+    let n = 0u64
+    let s: f64 = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        if !std.f64.is_nan(v) {
+            n += 1
+            if op < 3 { s += v }
+            else if n == 1 || (op == 3 && v < s) || (op == 4 && v > s) { s = v }
+        }
+    }
+    if op == 1 { n.to_f64() } else if n == 0 { missing() }
+    else if op == 2 { s / n.to_f64() } else { s }
+}
+
+// Trailing windows. NaNs do not contribute to min_periods.
+@export("rf_window")
+pub fn window(x: [f64], mut y: [f64], w: u64, least: u64, mean: u64) {
+    let n = 0u64
+    let s: f64 = 0.0
+    let add_err: f64 = 0.0
+    let sub_err: f64 = 0.0
+    let repeated = 0u64
+    let prev = missing()
+    for i in 0..x.len() {
+        if w == 0 { y[i] = if mean == 0 && least == 0 { 0.0 } else { missing() }; continue }
+        if i >= w {
+            let old = x[i-w]
+            if !std.f64.is_nan(old) {
+                let delta = 0.0-old-sub_err
+                let next = s+delta
+                sub_err = next-s-delta
+                s = next
+                n -= 1
+            }
+        }
+        if n == 0 { s = 0.0; add_err = 0.0; sub_err = 0.0; repeated = 0 }
+        let v = x[i]
+        if !std.f64.is_nan(v) {
+            let delta = v-add_err
+            let next = s+delta
+            add_err = next-s-delta
+            s = next
+            n += 1
+            repeated = if v == prev { repeated+1 } else { 1 }
+            prev = v
+        }
+        y[i] = if n < least || (mean == 1 && n == 0) { missing() }
+               else if n == 0 { 0.0 }
+               else if repeated >= n { if mean == 1 { prev } else { prev*n.to_f64() } }
+               else if mean == 1 { s/n.to_f64() } else { s }
+    }
+}
+
+@export("rf_group")
+pub fn group(x: [f64], keys: [f64], mut y: [f64], mut counts: [u64], op: u64) {
+    for i in 0..x.len() {
+        let v = x[i]
+        let k = keys[i]
+        if !std.f64.is_nan(k) && !std.f64.is_nan(v) {
+            let j = k.to_u64()
+            if op < 3 { y[j] += v }
+            else if counts[j] == 0 || (op == 3 && v < y[j]) || (op == 4 && v > y[j]) { y[j] = v }
+            counts[j] += 1
+        }
+    }
+    for j in 0..y.len() {
+        if op == 1 { y[j] = counts[j].to_f64() }
+        else if op > 1 && counts[j] == 0 { y[j] = missing() }
+        else if op == 2 { y[j] /= counts[j].to_f64() }
+    }
+}
+
+// Discover sorted integer groups. Reject unsupported keys before conversion.
+@export("rf_keys")
+pub fn keys(x: [f64], mut seen: [u8]) -> u64 {
+    let size = 0u64
+    for i in 0..x.len() {
+        let k = x[i]
+        if !std.f64.is_nan(k) {
+            if k < 0.0 || k >= seen.len().to_f64() { return seen.len()+1 }
+            let j = k.to_u64()
+            if k != j.to_f64() { return seen.len()+1 }
+            seen[j] = 1
+            if j >= size { size = j+1 }
+        }
+    }
+    size
+}
+
+@export("rf_map")
+pub fn transform(x: [f64], mut y: [f64], op: u64, a: f64) {
+    if op == 4 {
+        if x.len() > y.len() { return }
+        for i in 0..x.len() {
+            y[i] = if x[i] != x[i] { a } else { x[i] }
+        }
+        return
+    }
+    let s = if op == 6 { 1.0 } else { 0.0 }
+    for i in 0..x.len() {
+        let v = x[i]
+        if op == 0 { y[i] = v + a }
+        else if op == 1 { y[i] = v - a }
+        else if op == 2 { y[i] = v * a }
+        else if op == 3 { y[i] = v / a }
+        else if op == 7 { y[i] = if i == 0 { missing() } else { v - x[i-1] } }
+        else if op == 8 { y[i] = if i == 0 { missing() } else { x[i-1] } }
+        else if std.f64.is_nan(v) { y[i] = missing() }
+        else {
+            if op == 5 { s += v } else { s *= v }
+            y[i] = s
+        }
+    }
+}
+
+@export("rf_select")
+pub fn select(x: [f64], mut idx: [u64], op: u64, a: f64) -> u64 {
+    let n = 0u64
+    if op == 0 {
+        for i in 0..x.len() {
+            idx[n] = i
+            n += if x[i] > a { 1 } else { 0 }
+        }
+        return n
+    }
+    for i in 0..x.len() {
+        let v = x[i]
+        if (op == 0 && v > a) || (op == 1 && v < a) || (op == 2 && v == a) ||
+           (op == 3 && !std.f64.is_nan(v)) || (op == 4 && std.f64.is_nan(v)) {
+            idx[n] = i
+            n += 1
+        }
+    }
+    n
+}
+
+@export("rf_take")
+pub fn take(x: [f64], idx: [u64], mut y: [f64]) {
+    for i in 0..idx.len() {
+        y[i] = if idx[i] >= x.len() { missing() } else { x[idx[i]] }
+    }
+}
+
+// Stable indirect merge sort with missing values last.
+@export("rf_sort")
+pub fn sort(x: [f64], mut idx: [u64], mut buf: [u64], desc: u64) {
+    let n = x.len()
+    for i in 0..n { idx[i] = i }
+    let w = 1u64
+    while w < n {
+        let start = 0u64
+        while start < n {
+            let mid = if start+w < n { start+w } else { n }
+            let end = if mid+w < n { mid+w } else { n }
+            let l = start
+            let r = mid
+            for i in start..end {
+                let left = r == end
+                if l < mid && r < end {
+                    let a = x[idx[l]]
+                    let b = x[idx[r]]
+                    left = std.f64.is_nan(b) || (if desc == 0 { a <= b } else { a >= b })
+                }
+                if left { buf[i] = idx[l]; l += 1 } else { buf[i] = idx[r]; r += 1 }
+            }
+            start = end
+        }
+        for i in 0..n { idx[i] = buf[i] }
+        w *= 2
+    }
+}
+
+// Many-to-one left join. Zero is the absent sentinel in the lookup table.
+@export("rf_match")
+pub fn lookup(left: [f64], right: [f64], mut table: [u64], mut idx: [u64]) -> u64 {
+    for j in 0..right.len() {
+        let v = right[j]
+        if std.f64.is_nan(v) || v < 0.0 || v >= table.len().to_f64() { return 1 }
+        let k = v.to_u64()
+        if k.to_f64() != v || table[k] != 0 { return 1 }
+        table[k] = j+1
+    }
+    for i in 0..left.len() {
+        let v = left[i]
+        idx[i] = right.len()
+        if v >= 0.0 && v < table.len().to_f64() {
+            let k = v.to_u64()
+            if k.to_f64() == v && table[k] != 0 { idx[i] = table[k]-1 }
+        }
+    }
+    0
+}
+
+test "missing observations" {
+    let a: [f64; 4] = [1.0, missing(), 3.0, 5.0]
+    assert reduce(a, 2) == 3.0
+    assert reduce(a, 5) == 4.0
+}
+
+test "sample variance ignores missing entries and removes the offset" {
+    let a: [f64; 4] = [missing(), 1000000000000.0, 1000000000002.0, 1000000000004.0]
+    assert reduce(a, 5) == 4.0
+    assert reduce(a, 6) == 2.0
+    let b: [f64; 2] = [missing(), 1.0]
+    assert std.f64.is_nan(reduce(b, 6))
+}
+
+// Validate a compact integer label and sum the first measure in one scan.
+// On failure the caller discards the partial result and uses general grouping.
+@export("rf_dense_sum")
+pub fn dense_sum(keys: [f64], x: [f64], mut seen: [u8], mut sums: [f64]) -> u64 {
+    let size = 0u64
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !std.f64.is_nan(k) {
+            if k < 0.0 || k >= seen.len().to_f64() { return seen.len()+1 }
+            // The interval [2^52, 2^53) has unit spacing in binary64.
+            // Test exact integrality before using the mantissa as an index.
+            let biased = k+4503599627370496.0
+            if biased-4503599627370496.0 != k { return seen.len()+1 }
+            let j = std.f64.to_bits(biased) & 0x000fffffffffffffu64
+            seen[j] = 1
+            if j >= size { size = j+1 }
+            let value = x[i]
+            sums[j] += if std.f64.is_nan(value) { 0.0 } else { value }
+        }
+    }
+    size
+}
+
+@export("rf_sum_by_key")
+pub fn sum_by_key(keys: [f64], x: [f64], mut sums: [f64]) {
+    for i in 0..keys.len() {
+        if !std.f64.is_nan(keys[i]) {
+            let v = x[i]
+            sums[std.f64.to_bits(keys[i]+4503599627370496.0) & 0x000fffffffffffffu64] += if std.f64.is_nan(v) { 0.0 } else { v }
+        }
+    }
+}
+
+// Reuse each row position across two streams. This path is for positions
+// constructed by sort/selection, which cannot contain missing sentinels.
+@export("rf_take_pair")
+pub fn take_pair(a: [f64], b: [f64], idx: [u64], mut x: [f64], mut y: [f64]) {
+    for i in 0..idx.len() {
+        let j = idx[i]
+        x[i] = a[j]
+        y[i] = b[j]
+    }
+}
+
+test "validate dense keys before summation" {
+    let k: [f64; 4] = [0.0,1.0,0.0,missing()]
+    let x: [f64; 4] = [1.0,missing(),3.0,9.0]
+    let seen: [u8; 2] = [0,0]
+    let sums: [f64; 2] = [0.0,0.0]
+    let n = dense_sum(k,x,mut seen,mut sums)
+    assert n == 2 && seen[1] == 1 && sums[0] == 4.0 && sums[1] == 0.0
+}
+
+test "reduction lanes ignore missing values across the tail" {
+    let v: [f64; 67] = [missing(); 67]
+    assert std.f64.is_nan(reduce(v, 2))
+    assert std.f64.is_nan(reduce(v, 5))
+    v[31] = 1000000000000.0
+    v[32] = 1000000000001.0
+    v[66] = 1000000000002.0
+    assert reduce(v, 2) == 1000000000001.0
+    assert reduce(v, 6) == 1.0
+}

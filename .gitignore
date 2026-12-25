@@ -1,0 +1,9 @@
+.blood/
+.venv/
+__pycache__/
+*.pyc
+*.so
+rf.h
+api-audit.json
+.pytest_cache/
+local-results/

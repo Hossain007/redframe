@@ -1,0 +1,127 @@
+namespace redframe
+
+// Corrected, centered second moments for mergeable Pearson statistics.
+@export("rf_corr_block")
+pub fn corr_block(x: [f64], y: [f64], mut out: [f64]) {
+    let n = 0u64
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0..x.len() {
+        let a = x[i]
+        let b = y[i]
+        if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+            if n == 0 { ox = a; oy = b }
+            sx += a-ox
+            sy += b-oy
+            n += 1
+        }
+    }
+    out[0] = n.to_f64()
+    if n == 0 {
+        for j in 1..6u64 { out[j] = 0.0 }
+        return
+    }
+    let mx = sx/n.to_f64()
+    let my = sy/n.to_f64()
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    for i in 0..x.len() {
+        let a = x[i]
+        let b = y[i]
+        if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+            let u = (a-ox)-mx
+            let v = (b-oy)-my
+            xx += u*u
+            yy += v*v
+            xy += u*v
+            rx += u
+            ry += v
+        }
+    }
+    out[1] = ox+mx
+    out[2] = oy+my
+    out[3] = xx-rx*(rx/n.to_f64())
+    out[4] = yy-ry*(ry/n.to_f64())
+    out[5] = xy-rx*(ry/n.to_f64())
+}
+
+// Shift both inputs near their means. If cancellation would erase
+// significant bits, redo the block with the corrected two-pass algorithm.
+@export("rf_fast_corr")
+pub fn fast_corr(x: [f64], y: [f64], mut out: [f64]) {
+    let count = 0u64
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    for i in 0..x.len() {
+        let a = x[i]
+        let b = y[i]
+        if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+            count += 1
+            ox += (a-ox)/count.to_f64()
+            oy += (b-oy)/count.to_f64()
+            if count == 32 { break }
+        }
+    }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    let n: f64 = 0.0
+    for i in 0..x.len() {
+        let a = x[i]
+        let b = y[i]
+        let absent = std.f64.is_nan(a) || std.f64.is_nan(b)
+        let u = if absent { 0.0 } else { a-ox }
+        let v = if absent { 0.0 } else { b-oy }
+        n += if absent { 0.0 } else { 1.0 }
+        sx += u
+        sy += v
+        xx += u*u
+        yy += v*v
+        xy += u*v
+    }
+    if n < 2.0 || xx-sx*(sx/n) <= xx*0.01 || yy-sy*(sy/n) <= yy*0.01 {
+        corr_block(x,y,mut out)
+        return
+    }
+    out[0] = n
+    out[1] = ox+sx/n
+    out[2] = oy+sy/n
+    out[3] = xx-sx*(sx/n)
+    out[4] = yy-sy*(sy/n)
+    out[5] = xy-sx*(sy/n)
+}
+
+@export("rf_mask_indices")
+pub fn mask_indices(mask: [u8], mut positions: [u64], offset: u64) -> u64 {
+    let count = 0u64
+    for i in 0..mask.len() {
+        if count == positions.len() { break }
+        positions[count] = i+offset
+        count += if mask[i] == 0 { 0 } else { 1 }
+    }
+    count
+}
+
+@export("rf_compact_three")
+pub fn compact_three(mask: [u8], mut positions: [u64], a: [f64], b: [f64], c: [f64], mut x: [f64], mut y: [f64], mut z: [f64], offset: u64) -> u64 {
+    if a.len() != mask.len() || b.len() != mask.len() || c.len() != mask.len() { return 0 }
+    if x.len() != positions.len() || y.len() != positions.len() || z.len() != positions.len() { return 0 }
+    let count = 0u64
+    for i in 0..mask.len() {
+        if count == positions.len() { break }
+        positions[count] = i+offset
+        x[count] = a[i]
+        y[count] = b[i]
+        z[count] = c[i]
+        count += if mask[i] == 0 { 0 } else { 1 }
+    }
+    count
+}
+

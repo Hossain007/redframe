@@ -1,0 +1,5 @@
+Package {
+    name: "redframe"
+    version: "0.5.0"
+    ffi: Ffi { symbols: ["rf_*"] }
+}
